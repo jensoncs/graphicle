@@ -67,8 +67,11 @@ fn read_cached_helper(path: &Path) -> Option<Vec<u8>> {
     std::fs::read(path).ok()
 }
 
-/// Keep `bytes` at `path`, atomically, in a folder only this user can write.
-/// A failure only costs the next process a build.
+/// Keep `bytes` at `path`, atomically, in a folder only this user can write,
+/// and remove helpers kept under other keys (about 9 MB each). A failure only
+/// costs the next process a build.
+// ponytail: keeps one helper; two installs with different identities sharing
+// a HOME evict each other and rebuild (about 4 s), keep the newest N if that bites.
 fn store_cached_helper(path: &Path, bytes: &[u8]) {
     use std::io::Write;
     let Some(dir) = path.parent() else { return };
@@ -86,8 +89,16 @@ fn store_cached_helper(path: &Path, bytes: &[u8]) {
     let Ok(mut file) = tempfile::NamedTempFile::new_in(dir) else {
         return;
     };
-    if file.write_all(bytes).is_ok() {
-        let _ = file.persist(path);
+    if file.write_all(bytes).is_err() || file.persist(path).is_err() {
+        return;
+    }
+    // Only names shaped like a key are removed: never another writer's temporary file.
+    let key = |name: &str| name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit());
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        if Some(name.as_os_str()) != path.file_name() && name.to_str().is_some_and(key) {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -845,6 +856,20 @@ mod fact_encoding_tests {
         );
         mode(path.parent().unwrap(), 0o700);
         assert!(read_cached_helper(&path).is_some());
+    }
+    #[test]
+    fn keeping_a_helper_removes_helpers_kept_under_other_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("go-helper");
+        let old = folder.join("0".repeat(32));
+        let new = folder.join("1".repeat(32));
+        let other = folder.join("notes");
+        store_cached_helper(&old, b"old");
+        std::fs::write(&other, b"kept").unwrap();
+        store_cached_helper(&new, b"new");
+        assert!(!old.exists(), "a helper from an older identity");
+        assert_eq!(std::fs::read(&new).unwrap(), b"new");
+        assert!(other.exists(), "a file that is not a kept helper");
     }
     #[test]
     fn compiler_failures_name_the_bound_without_forwarding_process_output() {
